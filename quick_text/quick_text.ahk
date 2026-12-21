@@ -2,6 +2,7 @@
 #SingleInstance Force
 
 pathsFile := A_ScriptDir "\paths.ini"
+wheelMode := IniRead(pathsFile, "Taskbar", "WheelMode", "window")
 singleLine := "// gitignore"
 multiLine := "
 (
@@ -85,9 +86,16 @@ ShowQuickMenu(target)
     shortcuts.Add(commentPrompt "`tCtrl+Alt+3", InsertText.Bind(target, commentPrompt))
     shortcuts.Add("切换 ChatGPT 主窗口`tCtrl+Alt+Z", ToggleChatGPT.Bind(target))
     shortcuts.Add()
+    shortcuts.Add("切换到上一项`tAlt+滚轮向上", (*) => CycleWindows(-1))
+    shortcuts.Add("切换到下一项`tAlt+滚轮向下", (*) => CycleWindows(1))
     shortcuts.Add("增加不透明度`tCtrl+Alt+滚轮向上", AdjustOpacity.Bind(target, 10))
     shortcuts.Add("降低不透明度`tCtrl+Alt+滚轮向下", AdjustOpacity.Bind(target, -10))
     shortcuts.Add("恢复不透明`tCtrl+Alt+鼠标中键", AdjustOpacity.Bind(target, 0))
+    modes := Menu()
+    modes.Add("按应用切换", SetWheelMode.Bind("app"))
+    modes.Add("按窗口切换", SetWheelMode.Bind("window"))
+    modes.Check(wheelMode = "app" ? "按应用切换" : "按窗口切换")
+    popup.Add("任务栏滚轮", modes)
     popup.Add("快捷键备忘", shortcuts)
     popup.Add()
     popup.Add("打开脚本目录", (*) => Run(A_ScriptDir))
@@ -295,6 +303,9 @@ OpenFolder(folder, *)
     }
 }
 
+!WheelUp::CycleWindows(-1)
+!WheelDown::CycleWindows(1)
+
 #HotIf OverTaskbar()
 WheelUp::CycleWindows(-1)
 WheelDown::CycleWindows(1)
@@ -336,25 +347,46 @@ TaskbarItem(x, y)
     }
 }
 
+SetWheelMode(mode, *)
+{
+    global wheelMode
+    try {
+        IniWrite(mode, pathsFile, "Taskbar", "WheelMode")
+        wheelMode := mode
+    } catch OSError as err {
+        MsgBox("无法保存切换模式。`n" err.Message, "任务栏滚轮", "Iconx")
+    }
+}
+
 CycleWindows(direction)
 {
-    static windows := [], index := 0, last := 0
-    ; 连续滚动时保留窗口顺序，避免激活窗口改变顺序后只在两个窗口间来回切换。
+    ; 全局滚轮优先使用鼠标所在屏幕的任务栏。
+    MouseGetPos(&x, &y)
+    bar := WinExist("ahk_class Shell_TrayWnd")
+    for secondary in WinGetList("ahk_class Shell_SecondaryTrayWnd") {
+        monitor := DllCall("MonitorFromWindow", "Ptr", secondary, "UInt", 0, "Ptr")
+        if monitor && monitor = DllCall("MonitorFromPoint", "Int64", (y << 32) | (x & 0xFFFFFFFF), "UInt", 0, "Ptr") {
+            bar := secondary
+            break
+        }
+    }
+    if !bar {
+        return
+    }
     active := WinExist("A")
-    if A_TickCount - last > 1500 || !index || windows[index] != active {
-        windows := SwitchableWindows()
-        index := 0
-        for pos, hwnd in windows {
-            if hwnd = active {
-                index := pos
-                break
-            }
+    try {
+        windows := TaskbarWindows(TaskbarIds(bar), SwitchableWindows(), active, wheelMode)
+    } catch Error {
+        return
+    }
+    index := direction > 0 ? 0 : 1
+    for pos, hwnd in windows {
+        if hwnd = active {
+            index := pos
+            break
         }
     }
     Loop windows.Length {
-        if !index && direction < 0 {
-            index := 1
-        }
         index := Mod(index - 1 + direction + windows.Length, windows.Length) + 1
         hwnd := windows[index]
         if hwnd = active || !WinExist(hwnd) {
@@ -365,12 +397,154 @@ CycleWindows(direction)
                 WinRestore(hwnd)
             }
             WinActivate(hwnd)
-            last := A_TickCount
             return
         }
     }
-    index := 0
 }
+
+; 按任务栏控件顺序读取应用标识，未运行的固定图标没有对应窗口。
+TaskbarIds(bar)
+{
+    static uia := ComObject("{FF48DBA4-60EF-4201-AA87-54103EEF594E}", "{30CBE57D-D9D0-452A-AB13-7AC5AC4825EE}")
+    ComCall(6, uia, "Ptr", bar, "Ptr*", &ptr := 0)
+    root := ComValue(13, ptr)
+    ComCall(21, uia, "Ptr*", &ptr := 0)
+    condition := ComValue(13, ptr)
+    ComCall(6, root, "Int", 4, "Ptr", ComObjValue(condition), "Ptr*", &ptr := 0)
+    elements := ComValue(13, ptr)
+    ComCall(3, elements, "Int*", &count := 0)
+    ids := Map()
+    ids.CaseSense := "Off"
+    ; Map 遍历会按键排序，单独保留任务栏从左到右的顺序。
+    ids.order := []
+    Loop count {
+        ComCall(4, elements, "Int", A_Index - 1, "Ptr*", &ptr := 0)
+        item := ComValue(13, ptr)
+        ComCall(29, item, "Ptr*", &name := 0)
+        if !name {
+            continue
+        }
+        try {
+            if RegExMatch(StrGet(name, "UTF-16"), "i)^Appid:\s*(.+)$", &match) {
+                if !ids.Has(match[1]) {
+                    ids.order.Push(match[1])
+                    ids[match[1]] := []
+                }
+            }
+        } finally {
+            DllCall("OleAut32\SysFreeString", "Ptr", name)
+        }
+    }
+    return ids
+}
+
+TaskbarWindows(ids, windows, active, mode)
+{
+    static previous := []
+    for hwnd in windows {
+        try {
+            id := TaskbarId(hwnd, ids)
+            if id != "" {
+                ids[id].Push(hwnd)
+            }
+        }
+    }
+
+    ; 激活会改变窗口层叠顺序，保留组内已有顺序，新增窗口排在末尾。
+    result := []
+    for id in ids.order {
+        group := ids[id]
+        if !group.Length {
+            continue
+        }
+        if mode = "app" {
+            target := group[1]
+            for hwnd in group {
+                if hwnd = active {
+                    target := active
+                    break
+                }
+            }
+            result.Push(target)
+            continue
+        }
+        for old in previous {
+            for pos, hwnd in group {
+                if hwnd = old {
+                    result.Push(group.RemoveAt(pos))
+                    break
+                }
+            }
+        }
+        result.Push(group*)
+    }
+    if mode = "window" {
+        previous := result
+    }
+    return result
+}
+
+TaskbarId(hwnd, ids)
+{
+    path := WinGetProcessPath(hwnd)
+    if ids.Has(path) {
+        return path
+    }
+    if WinGetClass(hwnd) = "CabinetWClass" && ids.Has("Microsoft.Windows.Explorer") {
+        return "Microsoft.Windows.Explorer"
+    }
+    id := WindowAppId(hwnd)
+    if id != "" && ids.Has(id) {
+        return id
+    }
+    process := DllCall("OpenProcess", "UInt", 0x1000, "Int", 0, "UInt", WinGetPID(hwnd), "Ptr")
+    if process {
+        try {
+            buf := Buffer(512)
+            if !DllCall("GetApplicationUserModelId", "Ptr", process, "UInt*", &size := 256, "Ptr", buf) {
+                id := StrGet(buf, "UTF-16")
+                if ids.Has(id) {
+                    return id
+                }
+            }
+        } finally {
+            DllCall("CloseHandle", "Ptr", process)
+        }
+    }
+    SplitPath(path, , , , &base)
+    for id in ids.order {
+        if id = base || InStr(id, base ".") = 1 {
+            return id
+        }
+    }
+    return ""
+}
+
+; 读取窗口单独设置的 AppUserModelID。
+WindowAppId(hwnd)
+{
+    static iid := Buffer(16), key := Buffer(20)
+    static init := InitPropertyKey()
+    InitPropertyKey()
+    {
+        DllCall("ole32\CLSIDFromString", "Str", "{886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99}", "Ptr", iid)
+        DllCall("ole32\CLSIDFromString", "Str", "{9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3}", "Ptr", key)
+        NumPut("UInt", 5, key, 16)
+        return true
+    }
+    if DllCall("shell32\SHGetPropertyStoreForWindow", "Ptr", hwnd, "Ptr", iid, "Ptr*", &ptr := 0) {
+        return ""
+    }
+    props := ComValue(13, ptr)
+    value := Buffer(24, 0)
+    try {
+        ComCall(5, props, "Ptr", key, "Ptr", value)
+        return NumGet(value, "UShort") = 31 ? StrGet(NumGet(value, 8, "Ptr"), "UTF-16") : ""
+    } finally {
+        DllCall("ole32\PropVariantClear", "Ptr", value)
+    }
+}
+
 
 SwitchableWindows()
 {

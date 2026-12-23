@@ -1,26 +1,21 @@
 ﻿#Requires AutoHotkey v2.0
 #SingleInstance Force
 
-pathsFile := A_ScriptDir "\paths.ini"
-wheelMode := IniRead(pathsFile, "Taskbar", "WheelMode", "window")
-singleLine := "// gitignore"
-multiLine := "
-(
-// gitignore-start
-/*
-
-*/
-// gitignore-end
-)"
-commentPrompt := "使用 gitignoreline 添加注释"
+configFile := A_ScriptDir "\config.ini"
+wheelMode := IniRead(configFile, "Taskbar", "WheelMode", "window")
+wheelDelay := IniRead(configFile, "Taskbar", "WheelDelay", 30)
+if !IsInteger(wheelDelay) || wheelDelay < 0 {
+    wheelDelay := 30
+}
+textSlots := Map()
+LoadTextSlots()
 
 CoordMode("Mouse", "Screen")
 CoordMode("Caret", "Screen")
-SetTimer(CheckInputMode, 250)
+StartInputWatch()
 
-^!1::SendText(singleLine)
-^!2::SendText(multiLine)
-^!3::SendText(commentPrompt)
+~*LShift Up::QueueInputCheck()
+~*RShift Up::QueueInputCheck()
 
 ^!WheelUp::AdjustOpacity(WinExist("A"), 10)
 ^!WheelDown::AdjustOpacity(WinExist("A"), -10)
@@ -80,10 +75,25 @@ ShowQuickMenu(target)
     AddPathItems(popup)
     popup.Add()
 
+    texts := Menu()
     shortcuts := Menu()
-    shortcuts.Add("单行 gitignore`tCtrl+Alt+1", InsertText.Bind(target, singleLine))
-    shortcuts.Add("多行 gitignore`tCtrl+Alt+2", InsertText.Bind(target, multiLine))
-    shortcuts.Add(commentPrompt "`tCtrl+Alt+3", InsertText.Bind(target, commentPrompt))
+    hasTexts := false
+    for digit, item in textSlots {
+        if !item.enabled {
+            continue
+        }
+        hasTexts := true
+        caption := StrReplace(item.name, "&", "&&") "`tCtrl+Alt+" digit
+        texts.Add(caption, InsertText.Bind(target, item.content))
+        shortcuts.Add(caption, InsertText.Bind(target, item.content))
+    }
+    if hasTexts {
+        texts.Add()
+        shortcuts.Add()
+    }
+    texts.Add("管理快捷文本…", ManageTexts)
+    popup.Add("快捷文本", texts)
+
     shortcuts.Add("切换 ChatGPT 主窗口`tCtrl+Alt+Z", ToggleChatGPT.Bind(target))
     shortcuts.Add()
     shortcuts.Add("切换到上一项`tAlt+滚轮向上", (*) => CycleWindows(-1))
@@ -102,6 +112,123 @@ ShowQuickMenu(target)
     popup.Add("重新加载", (*) => Reload())
     popup.Show()
 }
+
+LoadTextSlots()
+{
+    defaults := Map(
+        "1", ["单行 gitignore", "// gitignore"],
+        "2", ["多行 gitignore", "// gitignore-start`n/*`n`n*/`n// gitignore-end"],
+        "3", ["使用 gitignoreline 添加注释", "使用 gitignoreline 添加注释"])
+    for digit in StrSplit("1234567890") {
+        section := "Text" digit
+        if defaults.Has(digit) && IniRead(configFile, section, "Enabled", "") = "" {
+            SaveTextSlot(digit, defaults[digit][1], defaults[digit][2], true)
+            continue
+        }
+        name := IniRead(configFile, section, "Name", "")
+        content := IniRead(configFile, section, "Content", "")
+        ; 两端的竖线保留首尾空格，先还原换行再还原百分号。
+        if SubStr(content, 1, 1) = "|" && SubStr(content, -1) = "|" {
+            content := SubStr(content, 2, -1)
+            content := StrReplace(StrReplace(content, "%0A", "`n", true), "%25", "%")
+        }
+        enabled := IniRead(configFile, section, "Enabled", 0) = 1
+        ApplyTextSlot(digit, name, content, enabled)
+    }
+}
+
+ApplyTextSlot(digit, name, content, enabled)
+{
+    enabled := enabled && name != "" && content != ""
+    if enabled {
+        Hotkey("^!" digit, (*) => SendText(content), "On")
+    } else if textSlots.Has(digit) && textSlots[digit].enabled {
+        Hotkey("^!" digit, "Off")
+    }
+    textSlots[digit] := {name: name, content: content, enabled: enabled}
+}
+
+SaveTextSlot(digit, name, content, enabled)
+{
+    content := StrReplace(content, "`r`n", "`n")
+    encoded := StrReplace(StrReplace(content, "%", "%25"), "`n", "%0A")
+    if StrLen(encoded) > 32000 {
+        throw ValueError("文本过长，请缩短后再保存。")
+    }
+    ; 保留禁用标记，删除默认条目后重启也不会重新生成。
+    section := "Enabled=" Integer(enabled) "`nName=" Chr(34) name Chr(34) "`nContent=|" encoded "|"
+    IniWrite(section, configFile, "Text" digit)
+    ApplyTextSlot(digit, name, content, enabled)
+}
+
+ManageTexts(*)
+{
+    static editor := 0
+    if editor {
+        editor.Show()
+        return
+    }
+    editor := Gui(, "快捷文本管理")
+    editor.SetFont("s10", "Microsoft YaHei UI")
+    editor.AddText("xm y16", "快捷键    Ctrl + Alt +")
+    slot := editor.AddDropDownList("x+10 yp-3 w85 Choose1", StrSplit("1234567890"))
+    editor.AddText("xm y+15", "名称")
+    titleBox := editor.AddEdit("xm w450 Limit80")
+    editor.AddText("xm y+12", "文本内容")
+    body := editor.AddEdit("xm w450 r9 Multi WantReturn")
+    active := editor.AddCheckbox("xm y+12", "启用该快捷键")
+    editor.AddButton("xm y+16 w90", "删除").OnEvent("Click", RemoveSlot)
+    editor.AddButton("x+170 w90", "保存").OnEvent("Click", SaveSlot)
+    editor.AddButton("x+10 w90", "取消").OnEvent("Click", CloseEditor)
+    editor.OnEvent("Close", CloseEditor)
+    editor.OnEvent("Escape", CloseEditor)
+    slot.OnEvent("Change", SelectSlot)
+    SelectSlot()
+    editor.Show()
+
+    SelectSlot(*)
+    {
+        item := textSlots[slot.Text]
+        titleBox.Value := item.name
+        body.Value := item.content
+        active.Value := item.content = "" || item.enabled
+    }
+
+    CloseEditor(*)
+    {
+        editor.Destroy()
+        editor := 0
+    }
+
+    SaveSlot(*)
+    {
+        name := Trim(titleBox.Value, " `t")
+        if name = "" || body.Value = "" {
+            MsgBox("请填写名称和文本内容。", "快捷文本", "Owner" editor.Hwnd)
+            return
+        }
+        CommitSlot(name, body.Value, active.Value)
+    }
+
+    RemoveSlot(*)
+    {
+        if MsgBox("删除 Ctrl + Alt + " slot.Text " 的快捷文本？", "快捷文本",
+            "YesNo Default2 Owner" editor.Hwnd) = "Yes" {
+            CommitSlot("", "", false)
+        }
+    }
+
+    CommitSlot(name, content, enabled)
+    {
+        try {
+            SaveTextSlot(slot.Text, name, content, enabled)
+            CloseEditor()
+        } catch Error as err {
+            MsgBox("保存失败。`n" err.Message, "快捷文本", "Iconx Owner" editor.Hwnd)
+        }
+    }
+}
+
 
 InsertText(target, content, *)
 {
@@ -240,7 +367,7 @@ CloseFolder(folder, window, *)
 ReadPaths()
 {
     entries := Map()
-    for line in StrSplit(IniRead(pathsFile, "Paths", , ""), "`n", "`r") {
+    for line in StrSplit(IniRead(configFile, "Paths", , ""), "`n", "`r") {
         pair := StrSplit(line, "=", , 2)
         if pair.Length = 2 && pair[1] != "" && pair[2] != "" {
             entries[pair[1]] := pair[2]
@@ -269,7 +396,7 @@ AddPath(*)
         index += 1
     }
     try {
-        IniWrite(folder, pathsFile, "Paths", "Folder" index)
+        IniWrite(folder, configFile, "Paths", "Folder" index)
     } catch OSError as err {
         MsgBox("无法保存路径。`n" err.Message, "添加路径", "Iconx")
     }
@@ -282,8 +409,8 @@ RemovePath(key, folder, *)
     }
 
     try {
-        if IniRead(pathsFile, "Paths", key, "") = folder {
-            IniDelete(pathsFile, "Paths", key)
+        if IniRead(configFile, "Paths", key, "") = folder {
+            IniDelete(configFile, "Paths", key)
         }
     } catch OSError as err {
         MsgBox("无法移除路径。`n" err.Message, "删除路径", "Iconx")
@@ -303,13 +430,16 @@ OpenFolder(folder, *)
     }
 }
 
-!WheelUp::CycleWindows(-1)
-!WheelDown::CycleWindows(1)
+; 第一个热键线程等待停滚，第二个线程只累加滚动量。
+#MaxThreadsPerHotkey 2
+!WheelUp::QueueWheel(-1)
+!WheelDown::QueueWheel(1)
 
 #HotIf OverTaskbar()
-WheelUp::CycleWindows(-1)
-WheelDown::CycleWindows(1)
+WheelUp::QueueWheel(-1)
+WheelDown::QueueWheel(1)
 #HotIf
+#MaxThreadsPerHotkey 1
 
 OverTaskbar()
 {
@@ -351,21 +481,67 @@ SetWheelMode(mode, *)
 {
     global wheelMode
     try {
-        IniWrite(mode, pathsFile, "Taskbar", "WheelMode")
+        IniWrite(mode, configFile, "Taskbar", "WheelMode")
         wheelMode := mode
     } catch OSError as err {
         MsgBox("无法保存切换模式。`n" err.Message, "任务栏滚轮", "Iconx")
     }
 }
 
-CycleWindows(direction)
+QueueWheel(direction)
 {
-    ; 全局滚轮优先使用鼠标所在屏幕的任务栏。
+    static waiting := false, total := 0, origin := 0, lastTick := 0
+    Critical("On")
     MouseGetPos(&x, &y)
-    bar := WinExist("ahk_class Shell_TrayWnd")
-    for secondary in WinGetList("ahk_class Shell_SecondaryTrayWnd") {
-        monitor := DllCall("MonitorFromWindow", "Ptr", secondary, "UInt", 0, "Ptr")
-        if monitor && monitor = DllCall("MonitorFromPoint", "Int64", (y << 32) | (x & 0xFFFFFFFF), "UInt", 0, "Ptr") {
+    screen := DllCall("MonitorFromPoint", "Int64", (y << 32) | (x & 0xFFFFFFFF), "UInt", 2, "Ptr")
+    if origin != screen {
+        origin := screen
+        total := 0
+    }
+    ; A_EventInfo 是滚轮增量，方向由热键决定。标准一格为 120 个单位。
+    total += direction * A_EventInfo
+    lastTick := DllCall("GetTickCount64", "UInt64")
+    if waiting {
+        return
+    }
+
+    waiting := true
+    try {
+        while wheelDelay > 0 {
+            remaining := wheelDelay - (DllCall("GetTickCount64", "UInt64") - lastTick)
+            if remaining <= 0 {
+                break
+            }
+            Critical("Off")
+            Sleep(remaining)
+            Critical("On")
+        }
+        ; 正反方向都向零取整，保留不足一格的余量。
+        remainder := Mod(total, 120)
+        steps := (total - remainder) // 120
+        total := remainder
+        if steps {
+            CycleWindows(steps, origin)
+        }
+    } finally {
+        waiting := false
+    }
+}
+
+CycleWindows(steps, screen := 0)
+{
+    static states := Map()
+    Critical("On")
+    if !screen {
+        MouseGetPos(&x, &y)
+        screen := DllCall("MonitorFromPoint", "Int64", (y << 32) | (x & 0xFFFFFFFF), "UInt", 2, "Ptr")
+    }
+
+    primary := WinExist("ahk_class Shell_TrayWnd")
+    bar := primary
+    secondaryBars := WinGetList("ahk_class Shell_SecondaryTrayWnd")
+    for secondary in secondaryBars {
+        if screen = DllCall("MonitorFromWindow", "Ptr", secondary, "UInt", 2, "Ptr") {
             bar := secondary
             break
         }
@@ -373,36 +549,68 @@ CycleWindows(direction)
     if !bar {
         return
     }
+    if !states.Has(bar) || states[bar].mode != wheelMode {
+        states[bar] := {mode: wheelMode, previous: [], last: 0, source: 0, tick: 0}
+    }
+    state := states[bar]
     active := WinExist("A")
     try {
-        windows := TaskbarWindows(TaskbarIds(bar), SwitchableWindows(), active, wheelMode)
+        ; 所有任务栏、主屏加所在屏、仅所在屏三种显示方式。
+        layout := RegRead("HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced",
+            "MMTaskbarMode", 0)
+        localOnly := secondaryBars.Length && (layout = 2 || (layout = 1 && bar != primary))
+        monitor := localOnly ? DllCall("MonitorFromWindow", "Ptr", bar, "UInt", 2, "Ptr") : 0
+        windows := TaskbarWindows(TaskbarIds(bar), SwitchableWindows(monitor), active, wheelMode, state)
     } catch Error {
         return
     }
-    index := direction > 0 ? 0 : 1
+
+    ; 切换尚未完成时沿用上次目标，手动激活其他应用时以实际前台为准。
+    index := 0
+    lastIndex := 0
     for pos, hwnd in windows {
         if hwnd = active {
             index := pos
-            break
+        }
+        if hwnd = state.last {
+            lastIndex := pos
         }
     }
+    if lastIndex && (!index || (active = state.source && A_TickCount - state.tick < 250)) {
+        index := lastIndex
+    }
+    if !windows.Length {
+        return
+    }
+    direction := steps > 0 ? 1 : -1
+    if !index {
+        index := direction > 0 ? 0 : 1
+    }
+    ; 先跳过中间窗口。仅在目标窗口已关闭时才沿原方向继续找。
+    index += Mod(steps, windows.Length) - direction
     Loop windows.Length {
         index := Mod(index - 1 + direction + windows.Length, windows.Length) + 1
         hwnd := windows[index]
-        if hwnd = active || !WinExist(hwnd) {
+        if !WinExist(hwnd) {
             continue
         }
         try {
-            if WinGetMinMax(hwnd) = -1 {
-                WinRestore(hwnd)
+            if hwnd != active {
+                if WinGetMinMax(hwnd) = -1 {
+                    WinRestore(hwnd)
+                }
+                WinActivate(hwnd)
             }
-            WinActivate(hwnd)
+            state.source := WinActive(hwnd) ? 0 : active
+            state.last := hwnd
+            state.tick := A_TickCount
             return
         }
     }
 }
 
-; 按任务栏控件顺序读取应用标识，未运行的固定图标没有对应窗口。
+; UIA 枚举顺序未必等于屏幕顺序，按按钮左边界排序，保留副屏负坐标。
+
 TaskbarIds(bar)
 {
     static uia := ComObject("{FF48DBA4-60EF-4201-AA87-54103EEF594E}", "{30CBE57D-D9D0-452A-AB13-7AC5AC4825EE}")
@@ -415,7 +623,7 @@ TaskbarIds(bar)
     ComCall(3, elements, "Int*", &count := 0)
     ids := Map()
     ids.CaseSense := "Off"
-    ; Map 遍历会按键排序，单独保留任务栏从左到右的顺序。
+    buttons := []
     ids.order := []
     Loop count {
         ComCall(4, elements, "Int", A_Index - 1, "Ptr*", &ptr := 0)
@@ -426,21 +634,33 @@ TaskbarIds(bar)
         }
         try {
             if RegExMatch(StrGet(name, "UTF-16"), "i)^Appid:\s*(.+)$", &match) {
-                if !ids.Has(match[1]) {
-                    ids.order.Push(match[1])
-                    ids[match[1]] := []
+                rect := Buffer(16, 0)
+                ComCall(43, item, "Ptr", rect)
+                left := NumGet(rect, 0, "Int")
+                if NumGet(rect, 8, "Int") <= left {
+                    continue
                 }
+                pos := buttons.Length + 1
+                while pos > 1 && buttons[pos - 1].x > left {
+                    pos -= 1
+                }
+                buttons.InsertAt(pos, {x: left, id: match[1]})
             }
         } finally {
             DllCall("OleAut32\SysFreeString", "Ptr", name)
         }
     }
+    for button in buttons {
+        if !ids.Has(button.id) {
+            ids.order.Push(button.id)
+            ids[button.id] := []
+        }
+    }
     return ids
 }
 
-TaskbarWindows(ids, windows, active, mode)
+TaskbarWindows(ids, windows, active, mode, state)
 {
-    static previous := []
     for hwnd in windows {
         try {
             id := TaskbarId(hwnd, ids)
@@ -468,7 +688,7 @@ TaskbarWindows(ids, windows, active, mode)
             result.Push(target)
             continue
         }
-        for old in previous {
+        for old in state.previous {
             for pos, hwnd in group {
                 if hwnd = old {
                     result.Push(group.RemoveAt(pos))
@@ -479,7 +699,7 @@ TaskbarWindows(ids, windows, active, mode)
         result.Push(group*)
     }
     if mode = "window" {
-        previous := result
+        state.previous := result
     }
     return result
 }
@@ -512,8 +732,18 @@ TaskbarId(hwnd, ids)
         }
     }
     SplitPath(path, , , , &base)
+    ; 部分桌面应用未在窗口上公开 AppUserModelID。
+    static aliases := Map("code", "Microsoft.VisualStudioCode", "feishu", "com.electron.Feishu",
+        "obsidian", "md.obsidian", "zcode", "dev.zcode.app")
+    base := StrLower(base)
+    if aliases.Has(base) && ids.Has(aliases[base]) {
+        return aliases[base]
+    }
+    if ids.Has(base) {
+        return base
+    }
     for id in ids.order {
-        if id = base || InStr(id, base ".") = 1 {
+        if InStr(id, base ".") = 1 || InStr("." id ".", "." base ".") {
             return id
         }
     }
@@ -546,11 +776,14 @@ WindowAppId(hwnd)
 }
 
 
-SwitchableWindows()
+SwitchableWindows(monitor := 0)
 {
     windows := []
     for hwnd in WinGetList() {
         try {
+            if monitor && monitor != DllCall("MonitorFromWindow", "Ptr", hwnd, "UInt", 2, "Ptr") {
+                continue
+            }
             style := WinGetExStyle(hwnd)
             if style & 0x08000080 || !WinGetTitle(hwnd)
                 || WinGetClass(hwnd) ~= "^(Progman|WorkerW|Shell_TrayWnd|Shell_SecondaryTrayWnd)$" {
@@ -567,6 +800,38 @@ SwitchableWindows()
         }
     }
     return windows
+}
+
+StartInputWatch()
+{
+    callback := CallbackCreate(QueueInputCheck, "", 7)
+    hooks := []
+    OnExit(StopInputWatch.Bind(hooks, callback))
+
+    ; 前台窗口切换、控件焦点变化。跳过脚本自己的提示窗口。
+    for eventId in [0x0003, 0x8005] {
+        hook := DllCall("user32\SetWinEventHook", "UInt", eventId, "UInt", eventId,
+            "Ptr", 0, "Ptr", callback, "UInt", 0, "UInt", 0, "UInt", 2, "Ptr")
+        if !hook {
+            throw OSError()
+        }
+        hooks.Push(hook)
+    }
+    CheckInputMode()
+}
+
+StopInputWatch(hooks, callback, *)
+{
+    for hook in hooks {
+        DllCall("user32\UnhookWinEvent", "Ptr", hook)
+    }
+    CallbackFree(callback)
+}
+
+QueueInputCheck(*)
+{
+    ; 合并连续事件，等微软拼音更新状态后只检查一次。
+    SetTimer(CheckInputMode, -30)
 }
 
 ReadInputMode(hwnd)
@@ -600,7 +865,7 @@ ReadInputMode(hwnd)
 
 CheckInputMode()
 {
-    static previous := 0, previousMode := ""
+    static previousMode := ""
     static badge := Gui("+AlwaysOnTop -Caption +ToolWindow +E0x08000020")
     static label := badge.AddText("x0 y0 Center w42 h24 +0x200 cWhite")
     static hide := ObjBindMethod(badge, "Hide")
@@ -614,10 +879,13 @@ CheckInputMode()
             return
         }
         mode := ReadInputMode(hwnd)
-        if mode = "" || (hwnd = previous && mode = previousMode) || !WinActive(hwnd) {
+        if mode = "" || mode = previousMode || !WinActive(hwnd) {
             return
         }
-        previous := hwnd
+        if previousMode = "" {
+            previousMode := mode
+            return
+        }
         previousMode := mode
         if !CaretGetPos(&x, &y) {
             MouseGetPos(&x, &y)
@@ -626,14 +894,29 @@ CheckInputMode()
         badge.MarginY := 0
         badge.BackColor := mode = "中" ? "C42B32" : "167849"
         label.Text := mode
-        scale := A_ScreenDPI / 96
+        ; 用完整屏幕定位光标，再按该屏幕的工作区避开任务栏。
+        ControlGetPos(, , &badgeW, &badgeH, label)
+        gap := 20
+        edge := 5
         Loop MonitorGetCount() {
             MonitorGet(A_Index, &left, &top, &right, &bottom)
-            if x >= left && x < right && y >= top && y < bottom {
-                x := Min(x + 12, right - Ceil(42 * scale))
-                y := Min(y + 22, bottom - Ceil(24 * scale))
-                break
+            if x < left || x >= right || y < top || y >= bottom {
+                continue
             }
+            MonitorGetWorkArea(A_Index, &left, &top, &right, &bottom)
+            if x - gap - badgeW >= left + edge {
+                x := x - gap - badgeW
+            } else {
+                x := x + gap
+            }
+            if y - gap - badgeH >= top + edge {
+                y := y - gap - badgeH
+            } else {
+                y := y + gap
+            }
+            x := Max(left + edge, Min(x, right - edge - badgeW))
+            y := Max(top + edge, Min(y, bottom - edge - badgeH))
+            break
         }
         badge.Show("NoActivate AutoSize x" x " y" y)
         SetTimer(hide, -800)

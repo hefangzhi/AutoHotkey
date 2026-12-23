@@ -14,8 +14,25 @@ CoordMode("Mouse", "Screen")
 CoordMode("Caret", "Screen")
 StartInputWatch()
 
+ToolTip("Quick Text 已启动")
+SetTimer(ToolTip, -1000)
+
 ~*LShift Up::QueueInputCheck()
 ~*RShift Up::QueueInputCheck()
+
+#q::
+{
+    SendInput("^#{Left}")
+    ToolTip("✅ 已切换到左侧桌面")
+    SetTimer(ToolTip, -1500)
+}
+
+#w::
+{
+    SendInput("^#{Right}")
+    ToolTip("✅ 已切换到右侧桌面")
+    SetTimer(ToolTip, -1500)
+}
 
 ^!WheelUp::AdjustOpacity(WinExist("A"), 10)
 ^!WheelDown::AdjustOpacity(WinExist("A"), -10)
